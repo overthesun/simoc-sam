@@ -168,6 +168,30 @@ i2c_address = 0x58
     label = "Ethanol"
     description = "Ethanol Concentration"
 
+[ens161]
+name = "ENS161"
+description = "Air Quality, TVOC, and eCO2 Sensor"
+module = "simoc_sam.sensors.ens161"
+i2c_address = 0x53
+
+    [ens161.data.aqi]
+    unit = ""
+    label = "AQI"
+    description = "Air Quality Index (1-5)"
+    type = "int"
+
+    [ens161.data.tvoc]
+    unit = "ppb"
+    label = "TVOC"
+    description = "Total Volatile Organic Compounds"
+    type = "int"
+
+    [ens161.data.eco2]
+    unit = "ppm"
+    label = "eCO2"
+    description = "CO2 Equivalent Concentration"
+    type = "int"
+
 [bme688]
 name = "BME688"
 description = "Temperature, Humidity, Pressure, and Gas Sensor"
