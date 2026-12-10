@@ -241,12 +241,12 @@ def create_app(db_path=None):
                          'attachment; filename=sensor_data.json'},
             )
         # CSV: one section per sensor is not spreadsheet-friendly, so we
-        # use long format: sensor, timestamp, metric columns (union)
+        # use long format: timestamp, metric columns (union), sensor
         all_metrics = sorted({m for metrics in selection.values()
                               for m in metrics})
         buffer = io.StringIO()
         writer = csv.writer(buffer)
-        writer.writerow(['sensor', 'timestamp_utc', *all_metrics])
+        writer.writerow(['timestamp_utc', *all_metrics, 'sensor'])
         rows = []
         for sensor, data in result.items():
             metrics = selection[sensor]
@@ -262,7 +262,7 @@ def create_app(db_path=None):
             ts = datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).replace(tzinfo=None)
             timestamp = ts.isoformat(sep=' ', timespec='seconds')
             writer.writerow([
-                sensor, timestamp, *values,
+                timestamp, *values, sensor,
             ])
         return Response(
             buffer.getvalue(),
