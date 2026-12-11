@@ -168,6 +168,32 @@ i2c_address = 0x58
     label = "Ethanol"
     description = "Ethanol Concentration"
 
+[sgp41]
+name = "SGP41"
+description = "VOC and NOx Gas Sensor"
+module = "simoc_sam.sensors.sgp41"
+i2c_address = 0x59
+
+    [sgp41.data.raw_voc]
+    unit = ""
+    label = "Raw VOC"
+    description = "Raw VOC signal output"
+
+    [sgp41.data.raw_nox]
+    unit = ""
+    label = "Raw NOx"
+    description = "Raw NOx signal output"
+
+    [sgp41.data.voc_index]
+    unit = ""
+    label = "VOC Index"
+    description = "VOC gas index (0 during warm-up, then 1-500)"
+
+    [sgp41.data.nox_index]
+    unit = ""
+    label = "NOx Index"
+    description = "NOx gas index (0 during warm-up, then 1-500)"
+
 [bme688]
 name = "BME688"
 description = "Temperature, Humidity, Pressure, and Gas Sensor"
