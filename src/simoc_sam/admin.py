@@ -8,6 +8,8 @@ Provides endpoints for:
 import re
 import sys
 import time
+import hmac
+import hashlib
 import inspect
 import logging
 import pathlib
@@ -29,8 +31,7 @@ from simoc_sam.sensors.utils import SENSOR_DATA
 
 # ─── paths ────────────────────────────────────────────────────────────────────
 
-_HERE = pathlib.Path(__file__).resolve().parent
-SIMOC_SAM_DIR = _HERE.parents[1]           # repository root (src/simoc_sam → src → repo)
+SIMOC_SAM_DIR = pathlib.Path(__file__).resolve().parents[2]
 SIMOC_SAM_SCRIPT = SIMOC_SAM_DIR / 'simoc-sam.py'
 LOGGER = logging.getLogger(__name__)
 _LOGIN_LIMIT = 5
@@ -40,6 +41,7 @@ _LOGIN_LOCK = threading.Lock()
 _HIDDEN_CONFIG_FIELDS = {
     'location', 'humans', 'volume',
     'use_https', 'admin_enabled', 'admin_secure', 'admin_visible',
+    'sio_host', 'sio_port', 'data_source', 'simoc_web_dist_dir',
     'admin_allow_commands', 'admin_allow_power',
 }
 
@@ -47,7 +49,8 @@ _HIDDEN_CONFIG_FIELDS = {
 # ─── command loading ─────────────────────────────────────────────────────────
 
 # Preferred display order for command groups in the admin UI.
-_GROUP_ORDER = ['Info', 'Services', 'Frontend', 'Network', 'System']
+_POWER_GROUP = 'Power'
+_GROUP_ORDER = ['Info', 'Devices', 'Services', 'Frontend', 'Network', 'System', _POWER_GROUP]
 
 
 def _load_commands():
@@ -69,6 +72,7 @@ def _load_commands():
             'doc': 'The command registry is unavailable.',
             'needs_root': False,
             'params': [],
+            'disabled': True,
         }}}
 
     ungrouped: dict = {}
@@ -111,6 +115,7 @@ _ALL_COMMANDS = {
     cmd_name: meta
     for group_cmds in COMMANDS.values()
     for cmd_name, meta in group_cmds.items()
+    if not meta.get('disabled', False)
 }
 
 
@@ -232,7 +237,16 @@ def _login_required():
         password_hash = sam_config.admin_password_path().read_text().strip()
     except OSError:
         return True
-    return session.get('admin_password_hash') != password_hash
+    expected_version = _admin_auth_version(password_hash)
+    session_version = session.get('admin_auth_version', '')
+    return not secrets.compare_digest(session_version, expected_version)
+
+
+def _admin_auth_version(password_hash):
+    key = current_app.secret_key
+    if isinstance(key, str):
+        key = key.encode()
+    return hmac.new(key, password_hash.encode(), hashlib.sha256).hexdigest()
 
 
 def _login_rate_limited(client_id):
@@ -318,7 +332,7 @@ def login():
     session.clear()
     session['admin_authenticated'] = True
     session['csrf_token'] = secrets.token_urlsafe(32)
-    session['admin_password_hash'] = password_hash
+    session['admin_auth_version'] = _admin_auth_version(password_hash)
     return jsonify({'success': True, 'csrf_token': session['csrf_token']})
 
 
@@ -367,31 +381,16 @@ def post_config():
     for name, value in submitted.items():
         if name not in schema:
             return jsonify({'error': f'Unknown field: {name!r}'}), 400
+        if name in _HIDDEN_CONFIG_FIELDS:  # can't change hidden fields
+            return jsonify({'error': f'{name!r} cannot be changed through the admin interface'}), 400
         info = schema[name]
         if not sam_config.validate_field(name, value, info['type'], info['options']):
             return jsonify({'error': f'Invalid value for {name!r}: {value!r}'}), 400
     try:
-        current_overrides = sam_config.read_user_overrides()
-        current_config = sam_config.get_config(current_overrides)
-        desired_values = {
-            name: getattr(current_config, name)
-            for name in schema
-        }
-        desired_values.update(submitted)
-        desired_config = sam_config.get_config(desired_values)
-        default_config = sam_config.get_config({})
+        changed_fields = sam_config.update_config_values(submitted)
     except sam_config.InvalidConfig:
-        LOGGER.warning('Rejected config update because the current or desired config is invalid')
+        LOGGER.warning('Rejected config update because the desired config is invalid')
         return jsonify({'error': 'Config values are invalid or inconsistent'}), 400
-    changed_fields = [
-        name for name in schema
-        if getattr(desired_config, name) != getattr(default_config, name)
-    ]
-    overrides = {
-        name: submitted.get(name, current_overrides.get(name))
-        for name in changed_fields
-    }
-    sam_config.save_user_config(overrides)
     related_commands = sorted({
         command
         for name in changed_fields
@@ -405,12 +404,28 @@ def post_config():
     })
 
 
+# Fixed, no-argument power actions -- gated by admin_allow_power, independent
+# of admin_allow_commands, since a locked-down instance may still want a
+# safe way to reboot/shut down without exposing the full command whitelist.
+_POWER_ACTIONS = {'reboot': 'reboot', 'shutdown': 'shutdown'}
+
+
 @admin_bp.get('/commands')
 def get_commands():
-    """Return the grouped command whitelist."""
-    if not _admin_allow_commands():
+    """Return command groups allowed by the admin command and power settings."""
+    allow_commands = _admin_allow_commands()
+    allow_power = _admin_allow_power()
+    if not allow_commands and not allow_power:
         return jsonify({'error': 'Running commands is disabled'}), 403
-    return jsonify({'commands': COMMANDS})
+
+    command_groups = {}
+    for category, commands in COMMANDS.items():
+        if category == _POWER_GROUP:
+            if allow_power:
+                command_groups[category] = commands
+        elif allow_commands:
+            command_groups[category] = commands
+    return jsonify({'commands': command_groups, 'group_order': _GROUP_ORDER})
 
 
 @admin_bp.post('/run')
@@ -430,6 +445,8 @@ def post_run():
         return jsonify({'error': '"args" must be an array of strings'}), 400
     if not all(isinstance(arg, str) for arg in extra_args):
         return jsonify({'error': '"args" must be an array of strings'}), 400
+    if command_name in _POWER_ACTIONS.values():
+        return jsonify({'error': 'Unknown or disallowed command'}), 400
     command = _ALL_COMMANDS.get(command_name)
     if command is None:
         return jsonify({'error': 'Unknown or disallowed command'}), 400
@@ -439,12 +456,6 @@ def post_run():
         return jsonify({'error': 'Command arguments are invalid'}), 400
     success, stdout, stderr = _run_command(command, validated_args)
     return jsonify({'success': success, 'stdout': stdout, 'stderr': stderr})
-
-
-# Fixed, no-argument power actions -- gated by admin_allow_power, independent
-# of admin_allow_commands, since a locked-down instance may still want a
-# safe way to reboot/shut down without exposing the full command whitelist.
-_POWER_ACTIONS = {'reboot': 'reboot', 'shutdown': 'shutdown'}
 
 
 @admin_bp.post('/power')

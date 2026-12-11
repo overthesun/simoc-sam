@@ -1,4 +1,6 @@
+import csv
 import json
+from types import SimpleNamespace
 
 from unittest.mock import patch
 from datetime import datetime, timezone, timedelta
@@ -6,6 +8,14 @@ from datetime import datetime, timezone, timedelta
 import pytest
 
 from simoc_sam.api import create_app, parse_timestamp, to_unix_ms
+
+
+@pytest.fixture(autouse=True)
+def patch_admin_session_secret(monkeypatch):
+    monkeypatch.setattr(
+        'simoc_sam.api.config.get_admin_session_secret',
+        lambda: b'test-secret',
+    )
 
 
 def test_session_cookie_secure_follows_use_https(tmp_path):
@@ -17,6 +27,36 @@ def test_session_cookie_secure_follows_use_https(tmp_path):
     with patch('simoc_sam.api.config.use_https', True):
         app = create_app(db_path=tmp_path / 'test2.db')
     assert app.config['SESSION_COOKIE_SECURE'] is True
+
+
+def test_admin_uses_dedicated_session_cookie_name(tmp_path):
+    current_config = SimpleNamespace(
+        use_https=False,
+        admin_enabled=True,
+        admin_secure=False,
+        admin_visible=True,
+        admin_allow_commands=True,
+        admin_allow_power=True,
+    )
+    with patch('simoc_sam.api.config.use_https', False), \
+         patch('simoc_sam.api.config.get_config', return_value=current_config), \
+         patch('simoc_sam.api.config.db_path', tmp_path / 'test.db'):
+        app = create_app()
+        client = app.test_client()
+        client.set_cookie('session', 'stale-secure-session', secure=True)
+
+        visibility = client.get('/api/admin/visibility')
+
+        assert visibility.status_code == 200
+        assert 'simoc_sam_session=' in visibility.headers['Set-Cookie']
+        assert 'Secure' not in visibility.headers['Set-Cookie']
+
+        response = client.post(
+            '/api/admin/logout',
+            headers={'X-CSRF-Token': visibility.get_json()['csrf_token']},
+        )
+
+    assert response.status_code == 200
 
 
 def make_timestamp(offset_seconds=0):
@@ -59,6 +99,12 @@ def test_parse_timestamp_naive_assumed_utc():
     dt = parse_timestamp('2026-01-15T12:00:00')
     assert dt.tzinfo == timezone.utc
 
+def test_to_unix_ms_preserves_milliseconds():
+    second = to_unix_ms('2026-01-15T12:00:00+00:00')
+    for milliseconds in (1, 123, 999):
+        timestamp = f'2026-01-15T12:00:00.{milliseconds:03}+00:00'
+        assert to_unix_ms(timestamp) == second + milliseconds
+
 def test_to_unix_ms():
     assert to_unix_ms('1970-01-01T00:00:01+00:00') == 1000
 
@@ -85,6 +131,7 @@ def test_sensors_metric_metadata(client):
     co2 = data['sensors']['scd30']['metrics']['co2']
     assert co2['label'] == 'CO2'
     assert co2['unit'] == 'ppm'
+    assert co2['description'] == 'CO2 Concentration'
 
 def test_sensors_inactive_when_empty(client):
     data = client.get('/api/sensors').get_json()
@@ -369,10 +416,36 @@ def test_export_csv(client, db_conn):
                                          'bme688': ['pressure']}, format='csv')
     assert response.status_code == 200
     assert response.mimetype == 'text/csv'
-    lines = response.data.decode().strip().splitlines()
-    assert lines[0] == 'sensor,timestamp,co2,pressure'
-    assert 'scd30,2026-01-15T12:00:00+00:00,700.0,' in lines
-    assert 'bme688,2026-01-15T12:00:00+00:00,,1013.2' in lines
+    rows = list(csv.reader(response.data.decode().splitlines()))
+    assert rows == [
+        ['sensor', 'timestamp_utc', 'co2', 'pressure'],
+        ['bme688', '2026-01-15 12:00:00', '', '1013.200000'],
+        ['scd30', '2026-01-15 12:00:00', '700.000000', ''],
+    ]
+
+def test_export_csv_sorts_rows_rounds_decimals_and_drops_subseconds(client, db_conn):
+    insert_row(db_conn, 'scd30',
+               timestamp='2026-01-15T14:00:00+00:00', co2=700.123456789)
+    insert_row(db_conn, 'bme688',
+               timestamp='2026-01-15T12:00:00.125+00:00',
+               pressure=1013.23456789)
+    insert_row(db_conn, 'scd30',
+               timestamp='2026-01-15T13:00:00+00:00', co2=701.987654321)
+
+    response = export(client, selection={'scd30': ['co2'],
+                                         'bme688': ['pressure']}, format='csv')
+
+    rows = list(csv.reader(response.data.decode().splitlines()))
+    assert [row[:2] for row in rows[1:]] == [
+        ['bme688', '2026-01-15 12:00:00'],
+        ['scd30', '2026-01-15 13:00:00'],
+        ['scd30', '2026-01-15 14:00:00'],
+    ]
+    assert [row[2:] for row in rows[1:]] == [
+        ['', '1013.234568'],
+        ['701.987654', ''],
+        ['700.123457', ''],
+    ]
 
 def test_export_defaults_to_csv(client, db_conn):
     insert_row(db_conn, 'scd30', co2=700)

@@ -470,7 +470,26 @@ span.flatpickr-weekday { background: var(--panel); color: var(--muted); fill: va
   letter-spacing: 0.06em;
 }
 
-.admin-cmd-btns { display: flex; flex-wrap: wrap; gap: 0.4rem; }
+.admin-cmd-btns {
+  --admin-cmd-button-height: 2rem;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.2rem;
+}
+.admin-cmd-pair {
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  width: 10rem;
+  gap: 0;
+  padding: 0.2rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.admin-cmd-pair .admin-cmd-btn {
+  box-sizing: border-box;
+  height: var(--admin-cmd-button-height);
+}
 
 .admin-cmd-btn {
   background: var(--bg);
@@ -481,10 +500,11 @@ span.flatpickr-weekday { background: var(--panel); color: var(--muted); fill: va
   cursor: pointer;
   font-size: 0.8rem;
 }
-.admin-cmd-btn.chunk-action-btn { padding: 0; }
+.admin-cmd-btns > .admin-cmd-btn {
+  box-sizing: border-box;
+  width: 10rem;
+}
 .admin-cmd-btn:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
-.admin-cmd-btn.needs-root { border-color: #5a3a2a; color: #cc8855; }
-.admin-cmd-btn.needs-root:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
 .admin-cmd-btn.danger { border-color: #5a2a2a; color: #cc6666; }
 .admin-cmd-btn.danger:hover:not(:disabled) { border-color: #cc4444; color: #ff8080; }
 .admin-cmd-btn:disabled { opacity: 0.5; cursor: default; }

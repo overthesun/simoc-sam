@@ -43,6 +43,7 @@ VENV_DIR = SIMOC_SAM_DIR / 'venv'
 VENV_PY = str(VENV_DIR / 'bin' / 'python3')
 DEPS = SIMOC_SAM_DIR / 'requirements.txt'
 DEV_DEPS = SIMOC_SAM_DIR / 'dev-requirements.txt'
+PYPROJECT = SIMOC_SAM_DIR / 'pyproject.toml'
 TMUX_SNAME = 'SAM'  # tmux session name
 HOSTNAME = socket.gethostname()
 
@@ -71,22 +72,14 @@ def cmd(func=None, *, category=None, admin=False, args_hint=None):
         return decorator(func)
     return decorator
 
-def run(args, **kwargs):
-    print('>>', ' '.join(args))
-    print('-'*80)
-    result = subprocess.run(args, **kwargs)
-    print('-'*80)
-    print('<<', result)
-    print()
-    return not result.returncode
-
 def needs_venv(func):
     """Ensure that the venv exist before calling func."""
     @functools.wraps(func)
     def inner(*args, **kwargs):
         if not VENV_DIR.exists():
             print('venv dir missing -- creating it')
-            create_venv()
+            if not setup_venv():
+                return False
         return func(*args, **kwargs)
     inner.needs_venv = True
     return inner
@@ -110,6 +103,30 @@ def needs_root(func):
     inner.needs_root = True
     return inner
 
+def run(args, **kwargs):
+    print('>>', ' '.join(args))
+    print('-'*80)
+    result = subprocess.run(args, **kwargs)
+    print('-'*80)
+    print('<<', result)
+    print()
+    return not result.returncode
+
+
+def confirm(question, *, default=True):
+    """Prompt for a yes/no answer, accepting the indicated default."""
+    choices = 'Y/n' if default else 'y/N'
+    while True:
+        answer = input(f'{question} [{choices}] ').strip().lower()
+        if not answer:
+            return default
+        if answer in ('y', 'yes'):
+            return True
+        if answer in ('n', 'no'):
+            return False
+        print('Please answer yes or no.')
+
+
 def write_template(path, replacements):
     """Replace {{placeholders}} in a file with the given replacements."""
     template = Template(path.read_text())
@@ -117,26 +134,80 @@ def write_template(path, replacements):
 
 
 @cmd
-def admin_password():
+def set_admin_password():
     """Set or replace the local admin password used by the web interface."""
-    from werkzeug.security import generate_password_hash
-    first = getpass.getpass('Admin password: ')
-    second = getpass.getpass('Repeat admin password: ')
-    if not first or first != second:
-        print('Passwords are empty or do not match.')
+    for _ in range(3):
+        password = getpass.getpass('Admin password: ')
+        repeated = getpass.getpass('Repeat admin password: ')
+        if password and password == repeated:
+            break
+        print('Passwords are empty or do not match. Please try again.')
+    else:
+        print('Admin password was not set after 3 attempts.')
         return False
+
+    from werkzeug.security import generate_password_hash
     path = simoc_config.admin_password_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(generate_password_hash(first))
+    path.write_text(generate_password_hash(password))
     path.chmod(0o600)
     print(f'Admin password saved to {path}')
+    return True
+
 
 @cmd
-def create_venv():
-    """Create and set up a virtualenv."""
-    if VENV_DIR.exists():
-        print('venv already exists -- use `clean-venv` to remove it.')
+def setup_admin(*, unsafe=False):
+    """Configure the web admin interface interactively."""
+    if unsafe:
+        print('WARNING: Enabling an unsafe admin interface: no password is '
+              'required, and commands and power actions are allowed.')
+        simoc_config.update_config_values({
+            'admin_enabled': True,
+            'admin_secure': False,
+            'admin_visible': True,
+            'admin_allow_commands': True,
+            'admin_allow_power': True,
+        })
+        print('Admin enabled without authentication. Do not expose this '
+              'interface to an untrusted network.')
         return True
+    if not confirm('Enable the admin interface in the web frontend?'):
+        simoc_config.update_config_values({'admin_enabled': False})
+        print('Admin interface disabled.')
+        return True
+    visible = confirm('Show the Admin button?')
+    secure = confirm('Require an admin password?')
+    if secure and not set_admin_password():
+        print('Admin setup cancelled.')
+        return False
+    allow_commands = confirm('Allow running system commands?')
+    allow_power = confirm('Allow rebooting and shutting down?')
+    use_https = confirm('Enable HTTPS with a self-signed certificate?')
+    simoc_config.update_config_values({
+        'admin_enabled': True,
+        'admin_secure': secure,
+        'admin_visible': visible,
+        'admin_allow_commands': allow_commands,
+        'admin_allow_power': allow_power,
+        'use_https': use_https,
+    })
+    if not secure:
+        print('WARNING: Admin access has no password. Anyone who can reach '
+              'the admin interface can use its enabled features.')
+    if secure and not use_https:
+        print('WARNING: HTTPS is disabled; admin credentials are sent over '
+              'an unencrypted connection.')
+    if use_https:
+        print('Reloading nginx to apply HTTPS configuration:')
+        if not setup_nginx():
+            print('Admin settings were saved, but nginx setup failed.')
+            return False
+    print('Admin interface configured.')
+    return True
+
+@cmd
+def setup_venv():
+    """Create or update the virtualenv and install its dependencies."""
     return (
         run([sys.executable, '-m', 'venv', str(VENV_DIR)]) and
         run([VENV_PY, '-m', 'pip', 'install', '--upgrade', 'pip']) and
@@ -146,10 +217,10 @@ def create_venv():
     )
 
 @cmd
-def clean_venv():
-    """Remove the venv dir."""
+def teardown_venv():
+    """Remove the virtualenv."""
     if not VENV_DIR.exists():
-        print(f'No venv dir found.')
+        print('No venv dir found.')
         return True
     print(f'Removing venv dir: {VENV_DIR}')
     shutil.rmtree(VENV_DIR)
@@ -159,21 +230,39 @@ def clean_venv():
 
 @cmd(category='System', admin=True)
 def update():
-    """Update the code to the latest version."""
-    # get the current branch
+    """Update the code and apply setup changes from the latest version."""
+    check_output = subprocess.check_output
     try:
-        branch = subprocess.check_output(['git', 'rev-parse', '--abbrev-ref', 'HEAD'],
-                                         cwd=SIMOC_SAM_DIR, text=True).strip()
+        branch = check_output(['git', 'rev-parse', '--abbrev-ref', 'HEAD'],
+                              cwd=SIMOC_SAM_DIR, text=True).strip()
     except subprocess.CalledProcessError:
-        print(f'Error: Failed to get the current branch.')
+        print('Error: Failed to get the current branch.')
         return False
-    # perform git pull
+
     print(f'Updating code to the latest version (current branch: {branch!r}).')
-    success = run(['git', 'pull', 'origin', branch], cwd=SIMOC_SAM_DIR)
+    if not run(['git', 'pull', 'origin', branch], cwd=SIMOC_SAM_DIR):
+        print('Update failed: see output above for details.')
+        return False
+    try:
+        changed = check_output(['git', 'diff', '--name-only', 'ORIG_HEAD', 'HEAD'],
+                               cwd=SIMOC_SAM_DIR, text=True).splitlines()
+    except subprocess.CalledProcessError:
+        print('Update was pulled, but failed to inspect the changed files.')
+        return False
+    success = True
+    if {DEPS.name, DEV_DEPS.name, PYPROJECT.name}.intersection(changed):
+        print('Dependency files changed; updating the virtual environment...')
+        if not setup_venv():
+            print('Dependency update failed; see output above for details.')
+            success = False
+    if any(path.startswith('frontend/') or path == 'configs/simoc_live.tmpl'
+           for path in changed):
+        print('Frontend files changed; updating the frontend deployment...')
+        if not setup_frontend():
+            print('Frontend update failed; see output above for details.')
+            success = False
     if success:
-        print('Code updated successfully.')
-    else:
-        print('Update failed: see error log above for details.')
+        print('Update performed successfully.')
     return success
 
 @cmd(category='System', admin=True)
@@ -339,15 +428,12 @@ def teardown_hotspot():
 
 @cmd(category='Network', admin=True, args_hint='ssid password [interface]')
 @needs_root
-def setup_wifi(ssid=None, password=None, interface='wlan0'):
+def setup_wifi(ssid, password, interface='wlan0'):
     """Setup a connection to an existing WiFi network."""
     wifi_nmconn = NM_DIR / f'{WIFI_CONN}.nmconnection'
     if wifi_nmconn.exists():
         print('WiFi connection already set up.  Use `teardown-wifi` to remove.')
         return True
-    if ssid is None or password is None:
-        print('Please provide the SSID and the password.')
-        return False
     repls = dict(
         conn_id=WIFI_CONN, conn_uuid=uuid.uuid4(), conn_interface=interface,
         wifi_mode='infrastructure', wifi_ssid=ssid, wifi_pass=password,
@@ -453,16 +539,16 @@ def setup_or_teardown_sensors(function, sensors=None):
         sensors = simoc_config.sensors
     return all([function(f'sensor-runner@{sensor}') for sensor in sensors])
 
-@cmd(category='Services', admin=True, args_hint='sensor1,sensor2  (blank = all from config)')
+@cmd(category='Devices', admin=True, args_hint='sensor1,sensor2 (no value = use config values)')
 @needs_root
 def setup_sensors(sensors=None):
-    """Setup systemd services that run the sensors."""
+    """Setup systemd services that run the sensors (no value = use config values)."""
     return setup_or_teardown_sensors(setup_systemd_unit, sensors)
 
-@cmd(category='Services', admin=True, args_hint='sensor1,sensor2  (blank = all from config)')
+@cmd(category='Devices', admin=True, args_hint='sensor1,sensor2 (no value = use config values)')
 @needs_root
 def teardown_sensors(sensors=None):
-    """Revert the changes made by the setup-sensors command."""
+    """Revert the changes made by the setup-sensors command (no value = use config values)."""
     return setup_or_teardown_sensors(teardown_systemd_unit, sensors)
 
 def setup_or_teardown_display(function, display=None):
@@ -474,16 +560,16 @@ def setup_or_teardown_display(function, display=None):
         return False
     return function(f'display-runner@{display}')
 
-@cmd(category='Services', admin=True, args_hint='display-name  (blank = from config)')
+@cmd(category='Devices', admin=True, args_hint='display-name (no value = use config value)')
 @needs_root
 def setup_display(display=None):
-    """Setup systemd service that runs the display."""
+    """Setup systemd service that runs the display (no value = use config value)."""
     return setup_or_teardown_display(setup_systemd_unit, display)
 
-@cmd(category='Services', admin=True)
+@cmd(category='Devices', admin=True, args_hint='display-name (no value = use config value)')
 @needs_root
 def teardown_display(display=None):
-    """Revert the changes made by the setup-display command."""
+    """Revert the changes made by the setup-display command (no value = use config value)."""
     return setup_or_teardown_display(teardown_systemd_unit, display)
 
 
@@ -550,7 +636,8 @@ def delete_db():
 def setup_nginx():
     """Setup nginx to serve the frontend and the socketio backend."""
     if not shutil.which('nginx'):
-        sys.exit('nginx not found. Install it with `sudo apt install nginx`.')
+        print('nginx not found. Install it with `sudo apt install nginx`.')
+        return False
     use_https = simoc_config.use_https
     # remove default site and add simoc_live site
     sites_enabled = pathlib.Path('/etc/nginx/sites-enabled/')
@@ -559,7 +646,8 @@ def setup_nginx():
         default.unlink()  # remove default site
     if use_https:
         if not shutil.which('openssl'):
-            sys.exit('openssl not found. Install it with `sudo apt install openssl`.')
+            print('openssl not found. Install it with `sudo apt install openssl`.')
+            return False
         ssl_dir = pathlib.Path('/etc/nginx/ssl')
         ssl_dir.mkdir(parents=True, exist_ok=True)
         certificate = ssl_dir / 'simoc-sam.crt'
@@ -586,7 +674,8 @@ def setup_nginx():
     if simoc_live_link.exists() or simoc_live_link.is_symlink():
         simoc_live_link.unlink()
     simoc_live_link.symlink_to(simoc_live)
-    assert run(['nginx', '-t'])  # ensure that the config is valid
+    if not run(['nginx', '-t']):  # ensure that the config is valid
+        return False
     # enable/start/reload nginx
     if not run(['systemctl', 'is-enabled', 'nginx']):
         run(['systemctl', 'enable', 'nginx'])
@@ -605,13 +694,13 @@ def teardown_nginx():
     return stopped and disabled
 
 
-@cmd(category='Services', admin=True)
+@cmd(category='Frontend', admin=True)
 @needs_root
 def setup_flask():
     """Setup a systemd service that runs the Flask API."""
     return setup_systemd_unit('flaskapi')
 
-@cmd(category='Services', admin=True)
+@cmd(category='Frontend', admin=True)
 @needs_root
 def teardown_flask():
     """Revert the changes made by the setup-flask command."""
@@ -770,7 +859,7 @@ def initial_setup():
     print('Updating apt packages...')
     apt_ok = update_apt_packages()
     print('Setting up virtualenv...')
-    venv_ok = create_venv()
+    venv_ok = setup_venv()
     print('Initial setup complete.\n\nPlease reboot the system.\n')
     return aliases_ok and dirs_ok and i2c_ok and locale_ok and apt_ok and venv_ok
 
@@ -834,7 +923,7 @@ def parse_timestamp(timestamp):
             print('Use ISO format (YYYY-MM-DD HH:MM:SS) or Unix timestamp.')
             return
 
-@cmd(category='System', admin=True, args_hint='timestamp (ISO or Unix, blank = now)')
+@cmd(category='System', admin=True, args_hint='timestamp (ISO or Unix, no value = now)')
 def set_rtc_time(timestamp=None):
     """Set the RTC time to the specified timestamp (ISO or Unix)."""
     dt = parse_timestamp(timestamp) if timestamp else datetime.datetime.now()
@@ -844,7 +933,7 @@ def set_rtc_time(timestamp=None):
     return (run(['sudo', 'hwclock', '--set', '--date', formatted]) and
             run(['timedatectl', 'status']))
 
-@cmd(category='System', admin=True)
+@cmd(category='Devices', admin=True)
 @needs_root
 def setup_rtc():
     """Setup PCF8523 RTC by adding dtoverlay to config.txt."""
@@ -867,7 +956,7 @@ def setup_rtc():
     print('After reboot, use the `set-rtc-time` command to set the RTC time.')
     return True
 
-@cmd(category='System', admin=True)
+@cmd(category='Devices', admin=True)
 @needs_root
 def teardown_rtc():
     """Revert the changes made by the setup-rtc command."""
@@ -895,13 +984,13 @@ def write_default_config(config_path):
     config_path.write_text(simoc_config.generate_config())
 
 
-@cmd(category='System', admin=True)
+@cmd(category='Power', admin=True)
 @needs_root
 def reboot():
     """Reboot the system."""
     return run(['systemctl', 'reboot'])
 
-@cmd(category='System', admin=True)
+@cmd(category='Power', admin=True)
 @needs_root
 def shutdown():
     """Shut down (power off) the system."""
@@ -983,14 +1072,14 @@ def config(key=None, value=None, *, path=False, create=False, clean=False,
             print('Run `sam config` to see all available keys.')
             return False
     try:
-        user_overrides = simoc_config.read_user_overrides()
+        if key is None or reset or value is None:
+            user_overrides = simoc_config.read_user_overrides()
         if key is None:
             simoc_config.print_all(schema, user_overrides)
             return True
         if reset:
             if key in user_overrides:
-                del user_overrides[key]
-                simoc_config.save_user_config(user_overrides)
+                simoc_config.reset_config_value(key)
                 default = simoc_config.format_value(schema[key]['default'])
                 print(f'Reset {key} to default: {default}')
             else:
@@ -1000,8 +1089,7 @@ def config(key=None, value=None, *, path=False, create=False, clean=False,
             simoc_config.print_one(key, schema, user_overrides)
             return True
         parsed = simoc_config.parse_value(value, schema[key])
-        user_overrides[key] = parsed
-        simoc_config.save_user_config(user_overrides)
+        simoc_config.update_config_values({key: parsed})
         print(f'{key} = {simoc_config.format_value(parsed)}')
         for related in simoc_config.RELATED_COMMANDS.get(key, ()):
             print(f'  To apply: sam {related}')

@@ -6,6 +6,7 @@ def test_sensor_data_i2c_mapping():
     """Test that I2C_TO_SENSOR_NAMES is correctly populated."""
     assert 0x61 in utils.I2C_TO_SENSOR_NAMES  # scd30
     assert 'scd30' in utils.I2C_TO_SENSOR_NAMES[0x61]
+    assert 'pmsa003i' in utils.I2C_TO_SENSOR_NAMES[0x12]
     # mock sensor has no i2c_address and must not appear in any lookup list
     assert all('mock' not in names for names in utils.I2C_TO_SENSOR_NAMES.values())
 
@@ -17,6 +18,8 @@ def test_delay():
     # Test that command line args override config defaults
     args = utils.parse_args(['-d', '5'])
     assert args.delay == 5.0
+    args = utils.parse_args(['--read-delay', '0.5'])
+    assert args.delay == 0.5
     args = utils.parse_args(['--read-delay', '5.5'])
     assert args.delay == 5.5
 

@@ -82,6 +82,16 @@ function formatTimeNow() {
   return new Date().toLocaleTimeString('en-GB');
 }
 
+function escapeHTML(value) {
+  return String(value).replace(/[&<>"']/g, (char) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;',
+  })[char]);
+}
+
 async function fetchAdminJSON(url, options = {}) {
   try {
     return await fetchJSON(url, options);
@@ -211,7 +221,7 @@ function renderLiveCards(sensors, latest) {
       const display = (value === null || value === undefined) ? '--'
         : (typeof value === 'number' ? value.toFixed(1) : value);
       const unit = meta.unit ? ` ${meta.unit}` : '';
-      return `<tr><td>${meta.label}</td>
+      return `<tr><td title="${escapeHTML(meta.description || '')}">${meta.label}</td>
               <td class="value">${display}${unit}</td></tr>`;
     }).join('');
     const ts = reading ? formatLocal(Date.parse(reading.timestamp)) : 'no data';
@@ -257,6 +267,7 @@ async function buildSelectionUI() {
       btn.type = 'button';
       btn.className = 'toggle';
       btn.textContent = meta.label;
+      btn.title = meta.description || '';
       btn.disabled = true;
       btn.addEventListener('click', () => {
         btn.classList.toggle('on');
@@ -678,6 +689,7 @@ function makeChartBox(sensor, metric, data, xMin, xMax) {
   const box = document.createElement('div');
   box.className = 'chart-box';
   box.innerHTML = `<h3>${info.name} — ${label}</h3><div class="chart-wrap"><canvas></canvas></div>`;
+  box.querySelector('h3').title = meta.description || '';
   const dataset = {
     label,
     data: prepareData(data.timestamps, data[metric]),
@@ -737,9 +749,9 @@ function makeTableBox(sensor, metrics, data) {
   const box = document.createElement('div');
   box.className = 'table-box';
   const headers = metrics.map((m) => {
-    const {label, unit} = info.metrics[m];
+    const {label, unit, description} = info.metrics[m];
     const text = unit ? `${label} (${unit})` : label;
-    return `<th>${text}</th>`;
+    return `<th title="${escapeHTML(description || '')}">${text}</th>`;
   }).join('');
   const rows = data.timestamps.map((ts, i) => {
     const cells = metrics.map((m) => `<td>${data[m][i] ?? ''}</td>`).join('');
@@ -764,6 +776,14 @@ function downloadBlob(content, filename, mimetype) {
   setTimeout(() => URL.revokeObjectURL(url), 0);
 }
 
+function formatCsvCell(value) {
+  // escape CSV delimiters and round numeric values to six decimal places
+  const text = value == null ? '' :
+    typeof value === 'number' && Number.isFinite(value) ?
+      value.toFixed(6) : String(value);
+  return /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+}
+
 function exportVisible() {
   // export the currently displayed (decimated) data, client-side
   if (!state.lastResult) {
@@ -779,15 +799,23 @@ function exportVisible() {
     return;
   }
   const allMetrics = [...new Set(Object.values(selection).flat())].sort();
-  const lines = [['sensor', 'timestamp', ...allMetrics].join(',')];
+  const lines = [['sensor', 'timestamp_utc', ...allMetrics].join(',')];
+  const rows = [];
   for (const [sensor, metrics] of Object.entries(selection)) {
     const data = state.lastResult[sensor];
     if (!data) continue;
     data.timestamps.forEach((ts, i) => {
       const values = allMetrics.map(
         (m) => metrics.includes(m) ? (data[m][i] ?? '') : '');
-      lines.push([sensor, new Date(ts).toISOString(), ...values].join(','));
+      rows.push({timestampMs: ts, sensor, values});
     });
+  }
+  rows.sort((a, b) => a.timestampMs - b.timestampMs ||
+    (a.sensor < b.sensor ? -1 : a.sensor > b.sensor ? 1 : 0));
+  for (const {timestampMs, sensor, values} of rows) {
+    const timestamp = new Date(timestampMs).toISOString()
+      .replace('T', ' ').replace(/\.\d{3}Z$/, '');
+    lines.push([sensor, timestamp, ...values].map(formatCsvCell).join(','));
   }
   downloadBlob(lines.join('\n'), 'sensor_data.csv', 'text/csv');
 }
@@ -840,11 +868,11 @@ async function loadAdmin() {
     if (!visibility.enabled) return;
     if (visibility.secure && !adminState.csrfToken) await loginAdmin();
     if (!visibility.secure) adminState.csrfToken = visibility.csrf_token;
-    $('#admin-commands-panel').hidden = !visibility.allow_commands;
-    $('#admin-power-panel').hidden = !visibility.allow_power;
+    const showCommands = visibility.allow_commands || visibility.allow_power;
+    $('#admin-commands-panel').hidden = !showCommands;
     const tasks = [loadAdminConfig()];
-    if (visibility.allow_commands) tasks.push(loadAdminCommands());
-    await Promise.all(tasks);
+    if (showCommands) tasks.push(loadAdminCommands());
+    if ((await Promise.all(tasks)).some((loaded) => !loaded)) return;
     adminState.loaded = true;
     $('#btn-admin-logout').hidden = !visibility.secure;
   } catch (err) {
@@ -901,6 +929,7 @@ async function logoutAdmin() {
   } finally {
     adminState.loaded = false;
     adminState.csrfToken = null;
+    setDirty(false);
     $('#btn-admin-logout').hidden = true;
     showSection('live');
   }
@@ -919,8 +948,10 @@ async function loadAdminConfig() {
     $('#admin-no-config-hint').hidden = data.user_config_exists;
     setDirty(false);
     markActiveSensors();
+    return true;
   } catch (err) {
     statusEl.textContent = `Error: ${err.message}`;
+    return false;
   }
 }
 
@@ -966,7 +997,12 @@ function renderConfigForm() {
       const label = document.createElement('label');
       label.className = 'admin-config-label';
       label.append(field.name);
-      label.htmlFor = `cfg-${field.name}`;
+      const checkboxGroup = field.type === 'list' && field.options?.length;
+      if (checkboxGroup) {
+        label.id = `cfg-${field.name}-label`;
+      } else {
+        label.htmlFor = `cfg-${field.name}`;
+      }
       if (field.description) {
         const help = document.createElement('span');
         help.className = 'admin-config-help';
@@ -1019,6 +1055,8 @@ function makeConfigInput(field) {
   if (field.type === 'list' && field.options && field.options.length) {
     const div = document.createElement('div');
     div.className = 'admin-config-checkboxes'; div.id = id;
+    div.setAttribute('role', 'group');
+    div.setAttribute('aria-labelledby', `${id}-label`);
     const checked = new Set(Array.isArray(val) ? val : []);
     for (const opt of field.options) {
       const lbl = document.createElement('label');
@@ -1072,8 +1110,11 @@ function collectConfigFields() {
       fields[field.name] = el.value.split(',').map((s) => s.trim()).filter(Boolean);
     } else if (field.type === 'int') {
       if (!el.value.trim()) continue;
-      const v = parseInt(el.value, 10);
-      if (!isNaN(v)) fields[field.name] = v;
+      const v = Number(el.value);
+      if (!Number.isInteger(v)) {
+        throw new Error(`${field.name} must be a whole number.`);
+      }
+      fields[field.name] = v;
     } else if (field.type === 'float') {
       if (!el.value.trim()) continue;
       const v = parseFloat(el.value);
@@ -1118,30 +1159,64 @@ async function saveAdminConfig() {
 async function loadAdminCommands() {
   try {
     const data = await fetchAdminJSON('/api/admin/commands');
-    renderCommandGroups(data.commands);
+    renderCommandGroups(data.commands, data.group_order);
+    return true;
   } catch (err) {
     $('#admin-commands-status').textContent = `Error loading commands: ${err.message}`;
+    return false;
   }
 }
 
-function renderCommandGroups(commands) {
+function renderCommandGroups(commands, groupOrder) {
   const container = $('#admin-command-groups');
   container.replaceChildren();
-  for (const [group, cmds] of Object.entries(commands)) {
+  const appendCommandButton = (parent, cmd, meta, isPowerCommand) => {
+    const btn = document.createElement('button');
+    btn.className = 'admin-cmd-btn' +
+      (meta.needs_root ? ' needs-root' : '') +
+      (isPowerCommand ? ' danger' : '');
+    btn.textContent = isPowerCommand
+      ? (cmd === 'reboot' ? 'Restart' : 'Shut down')
+      : cmd;
+    btn.title = meta.doc + (meta.args_hint ? `\nArgs: ${meta.args_hint}` : '');
+    btn.disabled = Boolean(meta.disabled);
+    btn.addEventListener('click', () => isPowerCommand
+      ? runAdminPower(cmd, btn)
+      : runAdminCommand(cmd, meta, btn));
+    parent.appendChild(btn);
+  };
+  const orderedGroups = [
+    ...groupOrder.filter((group) => Object.hasOwn(commands, group)),
+    ...Object.keys(commands).filter((group) => !groupOrder.includes(group)),
+  ];
+  for (const group of orderedGroups) {
+    const cmds = commands[group];
     const section = document.createElement('div');
-    section.className = 'admin-cmd-group';
+    section.className = 'admin-cmd-group' + (group === 'Power' ? ' admin-cmd-group-power' : '');
     const h3 = document.createElement('h3');
     h3.textContent = group;
     section.appendChild(h3);
     const btns = document.createElement('div');
     btns.className = 'admin-cmd-btns';
+    const commandNames = new Set(Object.keys(cmds));
+    const renderedCommands = new Set();
     for (const [cmd, meta] of Object.entries(cmds)) {
-      const btn = document.createElement('button');
-      btn.className = 'admin-cmd-btn' + (meta.needs_root ? ' needs-root' : '');
-      btn.textContent = cmd;
-      btn.title = meta.doc + (meta.args_hint ? `\nArgs: ${meta.args_hint}` : '');
-      btn.addEventListener('click', () => runAdminCommand(cmd, meta, btn));
-      btns.appendChild(btn);
+      if (renderedCommands.has(cmd)) continue;
+      const setupCmd = cmd.startsWith('setup-') ? cmd :
+        (cmd.startsWith('teardown-') ? `setup-${cmd.slice('teardown-'.length)}` : null);
+      const teardownCmd = setupCmd ? `teardown-${setupCmd.slice('setup-'.length)}` : null;
+      if (setupCmd && teardownCmd && commandNames.has(setupCmd) && commandNames.has(teardownCmd)) {
+        const pair = document.createElement('div');
+        pair.className = 'admin-cmd-pair';
+        appendCommandButton(pair, setupCmd, cmds[setupCmd], false);
+        appendCommandButton(pair, teardownCmd, cmds[teardownCmd], false);
+        btns.appendChild(pair);
+        renderedCommands.add(setupCmd);
+        renderedCommands.add(teardownCmd);
+      } else {
+        appendCommandButton(btns, cmd, meta, group === 'Power');
+        renderedCommands.add(cmd);
+      }
     }
     section.appendChild(btns);
     container.appendChild(section);
@@ -1151,8 +1226,8 @@ function renderCommandGroups(commands) {
 const CONFIRM_CMDS = new Set([
   'teardown-sensors', 'teardown-display', 'teardown-siobridge',
   'teardown-csvwriter', 'teardown-sqlwriter', 'teardown-mosquitto',
-  'teardown-frontend', 'teardown-nginx', 'teardown-hotspot', 'teardown-wifi',
-  'reboot', 'shutdown',
+  'teardown-frontend', 'teardown-flask', 'teardown-nginx', 'teardown-hotspot',
+  'teardown-wifi',
 ]);
 
 function commandArgs(cmd, meta) {
@@ -1259,13 +1334,13 @@ async function runAdminCommand(cmd, meta, btn) {
 $('#admin-config-form').addEventListener('input',  () => setDirty(true));
 $('#admin-config-form').addEventListener('change', () => setDirty(true));
 
-async function runAdminPower(action) {
+async function runAdminPower(action, button) {
   const label = action === 'reboot' ? 'restart' : 'shut down';
   if (!window.confirm(`Are you sure you want to ${label} the system?`)) return;
-  const statusEl = $('#admin-power-status');
+  const statusEl = $('#admin-commands-status');
   statusEl.textContent = `${label === 'restart' ? 'Restarting' : 'Shutting down'}\u2026`;
-  $('#btn-admin-reboot').disabled = true;
-  $('#btn-admin-shutdown').disabled = true;
+  const buttons = [...button.closest('.admin-cmd-group').querySelectorAll('button')];
+  buttons.forEach((powerButton) => { powerButton.disabled = true; });
   try {
     const data = await fetchAdminJSON('/api/admin/power', {
       method: 'POST',
@@ -1281,13 +1356,9 @@ async function runAdminPower(action) {
   } catch (err) {
     statusEl.textContent = `Error: ${err.message}`;
   } finally {
-    $('#btn-admin-reboot').disabled = false;
-    $('#btn-admin-shutdown').disabled = false;
+    buttons.forEach((powerButton) => { powerButton.disabled = false; });
   }
 }
-
-$('#btn-admin-reboot').addEventListener('click', () => runAdminPower('reboot'));
-$('#btn-admin-shutdown').addEventListener('click', () => runAdminPower('shutdown'));
 
 $('#btn-save-config').addEventListener('click', saveAdminConfig);
 $('#btn-admin-logout').addEventListener('click', logoutAdmin);

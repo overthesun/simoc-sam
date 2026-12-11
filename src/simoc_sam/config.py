@@ -1,13 +1,14 @@
 """SIMOC Live configuration: schema, loading, saving, and module-level vars.
 
 The ``sam config`` CLI command and the web admin interface use :func:`get_schema`,
-:func:`get_config`, :func:`save_user_config`, :func:`parse_value`, and the
-``print_*`` helpers defined here.
+:func:`get_config`, :func:`update_config_values`, :func:`reset_config_value`,
+:func:`parse_value`, and the ``print_*`` helpers defined here.
 
 User overrides are stored as TOML at ``~/.config/simoc-sam/config.toml``.
 Only changed fields are written; everything else falls back to defaults.
 """
 
+import os
 import sys
 import types
 import typing
@@ -15,6 +16,7 @@ import socket
 import pathlib
 import tomllib
 import secrets
+import tempfile
 import functools
 import dataclasses
 
@@ -29,13 +31,13 @@ _GROUPS: list[tuple[str, list[str]]] = [
     ('HAB info', ['location', 'humans', 'volume']),
     ('Sensors', ['sensors', 'sensor_read_delay']),
     ('Display', ['display', 'display_refresh', 'display_format']),
-    ('MQTT', ['mqtt_host', 'mqtt_port', 'mqtt_secure',
-              'mqtt_certs_dir', 'mqtt_reconnect_delay']),
+    ('MQTT', ['mqtt_host', 'mqtt_port', 'mqtt_secure', 'mqtt_certs_dir',
+              'mqtt_reconnect_delay', 'mqtt_topic_sub']),
     ('SIMOC Live frontend', ['live_refresh', 'use_https',
                              'admin_enabled', 'admin_secure', 'admin_visible',
                              'admin_allow_commands', 'admin_allow_power']),
     ('SIMOC Web', ['sio_host', 'sio_port', 'data_source',
-                   'mqtt_topic_sub', 'simoc_web_dist_dir']),
+                   'simoc_web_dist_dir']),
     ('Flask API', ['api_host', 'api_port']),
     ('Verbosity and logging', ['verbose_sensor', 'verbose_mqtt', 'enable_jsonl_logging',
                                'log_dir', 'data_dir', 'db_path']),
@@ -95,6 +97,7 @@ class SimocConfig:
     mqtt_certs_dir: pathlib.Path = f(pathlib.Path('~/.mqttcerts'),
                                      help='MQTT TLS certificates directory.')
     mqtt_reconnect_delay: float = f(5.0, help='MQTT reconnect delay in seconds.')
+    mqtt_topic_sub: str = f('#', help='MQTT topic to subscribe to.')
 
     # SIMOC Live frontend
     live_refresh: float = f(5.0, help='Seconds between live tab refreshes.')
@@ -109,7 +112,6 @@ class SimocConfig:
     sio_host: str = f('localhost', help='SIO bridge server hostname/IP.')
     sio_port: int = f(8081, help='SIO bridge server port.')
     data_source: typing.Literal['mqtt', 'logs'] = f('mqtt', help='Data source for the SIO bridge.')
-    mqtt_topic_sub: str = f('#', help='MQTT topic SIO bridge subscribes to.')
     simoc_web_dist_dir: pathlib.Path = f(pathlib.Path('/var/www/simoc'),
                                          help='Directory nginx serves the built frontend from.')
 
@@ -137,8 +139,7 @@ class SimocConfig:
 
     def __post_init__(self) -> None:
         # Validate field types and options against the schema
-        current = {f.name: getattr(self, f.name) for f in dataclasses.fields(self)
-                   if not f.name.startswith('_')}
+        current = {f.name: getattr(self, f.name) for f in dataclasses.fields(self)}
         validate_fields(current)
 
         # Expand ~ and absolutize all path fields (accepts both str and Path input)
@@ -243,8 +244,6 @@ def get_schema() -> dict[str, dict]:
     hints = typing.get_type_hints(SimocConfig)
     schema: dict[str, dict] = {}
     for f in dataclasses.fields(SimocConfig):
-        if f.name.startswith('_'):
-            continue
         default = get_field_default(f)
         field_type, options = get_field_type(hints[f.name], default)
         if isinstance(default, pathlib.Path):
@@ -324,13 +323,19 @@ def get_admin_session_secret() -> bytes:
     """Read or atomically create the Flask admin session secret."""
     path = admin_session_secret_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        with path.open('xb') as secret_file:
-            secret_file.write(secrets.token_bytes(32))
-        path.chmod(0o600)
-    except FileExistsError:
-        pass
-    return path.read_bytes()
+    if not path.exists():
+        with tempfile.NamedTemporaryFile(dir=path.parent) as temp:
+            temp.write(secrets.token_bytes(32))
+            temp.flush()
+            try:
+                os.link(temp.name, path)
+            except FileExistsError:
+                pass
+    secret = path.read_bytes()
+    if len(secret) != 32:
+        raise InvalidConfig('Admin session secret must be exactly 32 bytes')
+    path.chmod(0o600)
+    return secret
 
 
 def read_user_overrides() -> dict:
@@ -345,11 +350,47 @@ def read_user_overrides() -> dict:
         raise InvalidConfig(f'Invalid TOML syntax in <{path}>: {exc}') from exc
 
 
-def save_user_config(overrides: dict) -> None:
-    """Write the config template with overrides as live TOML values."""
+def _set_module_attrs(cfg: SimocConfig) -> None:
+    """Expose the config values as module-level attributes."""
+    module = sys.modules[__name__]
+    for field in dataclasses.fields(cfg):
+        setattr(module, field.name, getattr(cfg, field.name))
+
+
+def _apply_overrides(overrides: dict) -> list[str]:
+    """Write overrides and return fields changed from the previous config."""
+    old_config = get_config()  # old config with user overrides applied
+    new_config = get_config(overrides)  # new config with user overrides applied
+    defaults = get_config({})  # default config with no user overrides
+    actual_overrides = {name: value for name, value in overrides.items()
+                        if getattr(new_config, name) != getattr(defaults, name)}
+    content = generate_config(actual_overrides)  # only write non-default values
     path = config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(generate_config(overrides))
+    path.write_text(content)
+    _set_module_attrs(new_config)
+    # return all fields that changed from the previous config
+    return [field.name for field in dataclasses.fields(new_config)
+            if getattr(old_config, field.name) != getattr(new_config, field.name)]
+
+
+def update_config_values(overrides: dict) -> list[str]:
+    """Update config values and return the effective fields that changed."""
+    merged_overrides = read_user_overrides()
+    merged_overrides.update(overrides)
+    return _apply_overrides(merged_overrides)
+
+
+def reset_config_value(name: str) -> bool:
+    """Reset a config value and return whether its effective value changed."""
+    if name not in get_schema():
+        raise InvalidConfig(f'{name!r} is not a known config field')
+    overrides = read_user_overrides()
+    if name not in overrides:
+        return False
+    overrides.pop(name)
+    _apply_overrides(overrides)
+    return True
 
 
 def get_config(overrides: dict | None = None) -> SimocConfig:
@@ -451,23 +492,40 @@ def print_defaults(schema: dict) -> None:
             print(f'  {name:32}= {format_value(info["default"])}')
 
 
-# Maps config field names to the sam command(s) that apply the change.
-# Shown as a hint by `sam config KEY VALUE` after saving.
+# Maps config fields to setup commands that apply the change.
+# Used for apply hints by `sam config` and the web admin.
 RELATED_COMMANDS: dict[str, tuple[str, ...]] = {
     'sensors': ('setup-sensors',),
+    'sensor_read_delay': ('setup-sensors',),
     'display': ('setup-display',),
+    'display_refresh': ('setup-display',),
+    'display_format': ('setup-display',),
+    'use_https': ('setup-nginx', 'setup-flask'),
     # these are read by sensor-runner (MQTTWrapper) and siobridge, not by
     # the local Mosquitto broker started by setup-mosquitto
-    'mqtt_host': ('setup-sensors', 'setup-siobridge'),
-    'mqtt_port': ('setup-sensors', 'setup-siobridge'),
-    'mqtt_secure': ('setup-sensors', 'setup-siobridge'),
-    'mqtt_certs_dir': ('setup-sensors', 'setup-siobridge'),
+    'mqtt_host': ('setup-sensors', 'setup-display',
+                  'setup-csvwriter', 'setup-sqlwriter'),
+    'mqtt_port': ('setup-sensors', 'setup-display',
+                  'setup-csvwriter', 'setup-sqlwriter'),
+    'mqtt_secure': ('setup-sensors',),
+    'mqtt_certs_dir': ('setup-sensors',),
+    'mqtt_reconnect_delay': ('setup-display',),
+    'mqtt_topic_sub': ('setup-sensors', 'setup-display',
+                       'setup-csvwriter', 'setup-sqlwriter'),
     'data_source': ('setup-siobridge',),
     'sio_host': ('setup-siobridge',),
-    'sio_port': ('setup-siobridge',),
+    'sio_port': ('setup-siobridge', 'setup-nginx'),
     'api_host': ('setup-flask',),
-    'api_port': ('setup-flask',),
-    'simoc_web_dist_dir': ('setup-nginx',),
+    'api_port': ('setup-flask', 'setup-nginx'),
+    'simoc_web_dist_dir': ('setup-frontend',),
+    'verbose_sensor': ('setup-sensors',),
+    'verbose_mqtt': ('setup-sensors', 'setup-display'),
+    'enable_jsonl_logging': ('setup-sensors',),
+    'log_dir': ('setup-sensors',),
+    'data_dir': ('setup-csvwriter',),
+    'db_path': ('setup-sqlwriter', 'setup-flask'),
+    'bno085_default_err_value': ('setup-sensors',),
+    'bno085_enabled_features': ('setup-sensors',),
 }
 
 
@@ -480,6 +538,4 @@ try:
 except InvalidConfig as exc:
     print(f'Warning: {exc}', file=sys.stderr)
 else:
-    for _f in dataclasses.fields(_cfg):
-        if not _f.name.startswith('_'):
-            setattr(sys.modules[__name__], _f.name, getattr(_cfg, _f.name))
+    _set_module_attrs(_cfg)

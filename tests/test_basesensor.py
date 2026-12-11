@@ -3,6 +3,7 @@ import pathlib
 import importlib
 
 from unittest.mock import patch
+from datetime import datetime, timezone
 
 import pytest
 
@@ -106,6 +107,13 @@ def test_name_type():
         assert sensor.type == 'TestSensor'
         assert sensor.description == 'HAL 9000'
 
+def test_get_timestamp_uses_millisecond_precision(sensor):
+    with patch('simoc_sam.sensors.basesensor.datetime') as mock_datetime:
+        mock_datetime.now.return_value = datetime(
+            2026, 1, 15, 12, 0, 0, 123456, tzinfo=timezone.utc,
+        )
+        assert sensor.get_timestamp() == '2026-01-15T12:00:00.123+00:00'
+
 def test_board_busio_not_imported_for_plain_sensors():
     # MockSensor/VernierX sensors don't need board/busio -- only AdafruitSensor does
     with patch.object(sensor_utils, 'import_board') as mock_board, \
@@ -166,6 +174,29 @@ def test_reading_delay(sensor):
     readings = list(sensor.iter_readings(delay=0.1, n=3))
     te = time.time()
     assert te-ts > 0.1
+
+def test_reading_delay_accounts_for_read_time(sensor, monkeypatch):
+    clock = [0]
+    sleeps = []
+
+    def monotonic():
+        return clock[0]
+
+    def sleep(delay):
+        sleeps.append(delay)
+        clock[0] += delay
+
+    def read_sensor_data():
+        clock[0] += 0.4
+        return dict(READING)
+
+    monkeypatch.setattr(basesensor.time, 'monotonic', monotonic)
+    monkeypatch.setattr(basesensor.time, 'sleep', sleep)
+    monkeypatch.setattr(sensor, 'read_sensor_data', read_sensor_data)
+
+    list(sensor.iter_readings(delay=1, n=3))
+
+    assert sleeps == pytest.approx([0.6, 0.6])
 
 def test_reading_num(sensor):
     assert sensor.reading_num == 0

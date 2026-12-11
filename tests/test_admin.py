@@ -43,7 +43,9 @@ def test_get_config_returns_schema_and_values(client):
     groups = {field['group'] for field in data['schema']}
     names = {field['name'] for field in data['schema']}
     assert 'HAB info' not in groups
+    assert 'SIMOC Web' not in groups
     assert not {'location', 'humans', 'volume', 'use_https', 'admin_enabled'} & names
+    assert not {'sio_host', 'sio_port', 'data_source', 'simoc_web_dist_dir'} & names
     assert 'use_https' not in data['values']
     sensors = next(field for field in data['schema'] if field['name'] == 'sensors')
     assert sensors['type'] == 'list'
@@ -182,7 +184,7 @@ def test_secure_admin_can_save_after_login(client):
         csrf_token = login_response.get_json()['csrf_token']
         response = test_client.post(
             '/api/admin/config',
-            json={'fields': {'humans': 2}},
+            json={'fields': {'mqtt_port': 1234}},
             headers={'X-CSRF-Token': csrf_token},
         )
 
@@ -203,16 +205,17 @@ def test_post_config_structured_saves_valid_overrides(client):
     test_client, config_path = client
 
     response = test_client.post('/api/admin/config', json={
-        'fields': {'humans': 3, 'sensors': ['scd30']},
+        'fields': {'mqtt_port': 1234, 'sensors': ['scd30']},
     })
 
     assert response.status_code == 200
     data = response.get_json()
     assert data['success'] is True
-    assert data['changed_fields'] == ['humans', 'sensors']
-    assert data['related_commands'] == ['setup-sensors']
+    assert data['changed_fields'] == ['sensors', 'mqtt_port']
+    assert data['related_commands'] == ['setup-csvwriter', 'setup-display',
+                                        'setup-sensors', 'setup-sqlwriter']
     assert admin.sam_config.read_user_overrides() == {
-        'humans': 3,
+        'mqtt_port': 1234,
         'sensors': ['scd30'],
     }
     assert config_path.exists()
@@ -222,17 +225,17 @@ def test_post_config_structured_preserves_existing_overrides(client):
     test_client, _ = client
 
     first = test_client.post('/api/admin/config', json={
-        'fields': {'humans': 3, 'sensors': ['scd30']},
+        'fields': {'mqtt_port': 1234, 'sensors': ['scd30']},
     })
     assert first.status_code == 200
 
     second = test_client.post('/api/admin/config', json={
-        'fields': {'humans': 4},
+        'fields': {'mqtt_port': 5678},
     })
 
     assert second.status_code == 200
     assert admin.sam_config.read_user_overrides() == {
-        'humans': 4,
+        'mqtt_port': 5678,
         'sensors': ['scd30'],
     }
 
@@ -241,19 +244,38 @@ def test_post_config_structured_removes_values_reset_to_defaults(client):
     test_client, _ = client
 
     response = test_client.post('/api/admin/config', json={
-        'fields': {'humans': 3, 'sensors': ['scd30']},
+        'fields': {'mqtt_port': 1234, 'sensors': ['scd30']},
     })
     assert response.status_code == 200
 
     response = test_client.post('/api/admin/config', json={
-        'fields': {'humans': 0, 'sensors': ['bme688', 'scd30', 'sgp30']},
+        'fields': {'mqtt_port': 1883, 'sensors': ['bme688', 'scd30', 'sgp30']},
     })
 
     assert response.status_code == 200
     data = response.get_json()
-    assert data['changed_fields'] == []
-    assert data['related_commands'] == []
+    assert data['changed_fields'] == ['sensors', 'mqtt_port']
+    assert data['related_commands'] == ['setup-csvwriter', 'setup-display',
+                                        'setup-sensors', 'setup-sqlwriter']
     assert admin.sam_config.read_user_overrides() == {}
+
+
+def test_post_config_updates_and_resets_related_fields_atomically(client):
+    test_client, _ = client
+    admin.sam_config.update_config_values({'verbose_sensor': True})
+
+    response = test_client.post('/api/admin/config', json={
+        'fields': {
+            'verbose_sensor': False,
+            'enable_jsonl_logging': False,
+        },
+    })
+
+    assert response.status_code == 200
+    assert response.get_json()['related_commands'] == ['setup-sensors']
+    assert admin.sam_config.read_user_overrides() == {
+        'enable_jsonl_logging': False,
+    }
 
 
 def test_post_config_structured_rejects_unknown_field(client):
@@ -268,16 +290,37 @@ def test_post_config_structured_rejects_unknown_field(client):
     assert not config_path.exists()
 
 
-def test_post_config_structured_rejects_invalid_combination(client):
+@pytest.mark.parametrize(('field', 'value'), [
+    ('use_https', True),
+    ('admin_enabled', True),
+    ('admin_secure', False),
+    ('admin_visible', True),
+    ('admin_allow_commands', True),
+    ('admin_allow_power', True),
+])
+def test_post_config_rejects_admin_security_fields(client, field, value):
     test_client, config_path = client
 
     response = test_client.post('/api/admin/config', json={
-        'fields': {'data_source': 'logs', 'enable_jsonl_logging': False},
+        'fields': {field: value},
+    })
+
+    assert response.status_code == 400
+    assert 'cannot be changed through the admin interface' in response.get_json()['error']
+    assert not config_path.exists()
+
+
+def test_post_config_structured_rejects_invalid_combination(client):
+    test_client, config_path = client
+    admin.sam_config.update_config_values({'data_source': 'logs'})
+
+    response = test_client.post('/api/admin/config', json={
+        'fields': {'enable_jsonl_logging': False},
     })
 
     assert response.status_code == 400
     assert response.get_json()['error'] == 'Config values are invalid or inconsistent'
-    assert not config_path.exists()
+    assert admin.sam_config.read_user_overrides() == {'data_source': 'logs'}
 
 
 def test_post_config_rejects_invalid_existing_config(client):
@@ -285,11 +328,24 @@ def test_post_config_rejects_invalid_existing_config(client):
     config_path.write_text('mqtt_port = "not an integer"\n')
 
     response = test_client.post('/api/admin/config', json={
-        'fields': {'humans': 3},
+        'fields': {'mqtt_topic_sub': 'sensors/#'},
     })
 
     assert response.status_code == 400
     assert response.get_json()['error'] == 'Config values are invalid or inconsistent'
+
+
+def test_post_config_cannot_repair_invalid_existing_field(client):
+    test_client, config_path = client
+    config_path.write_text('mqtt_port = "not an integer"\n')
+
+    response = test_client.post('/api/admin/config', json={
+        'fields': {'mqtt_port': 1884},
+    })
+
+    assert response.status_code == 400
+    assert response.get_json()['error'] == 'Config values are invalid or inconsistent'
+    assert admin.sam_config.read_user_overrides() == {'mqtt_port': 'not an integer'}
 
 
 def test_post_run_rejects_unknown_command(client):
@@ -304,18 +360,46 @@ def test_post_run_rejects_unknown_command(client):
     assert response.get_json()['error'] == 'Unknown or disallowed command'
 
 
+def test_load_command_failure_is_not_executable():
+    with patch.object(admin.importlib.util, 'spec_from_file_location',
+                      side_effect=ImportError('registry unavailable')):
+        commands = admin._load_commands()
+
+    error_command = commands['Error']['load-error']
+    assert error_command['disabled'] is True
+    assert 'load-error' not in admin._ALL_COMMANDS
+
+
+def test_post_run_rejects_load_error_command(client):
+    test_client, _ = client
+
+    response = test_client.post('/api/admin/run', json={
+        'cmd': 'load-error',
+        'args': [],
+    })
+
+    assert response.status_code == 400
+    assert response.get_json()['error'] == 'Unknown or disallowed command'
+
+
 def test_get_commands_exposes_argument_metadata(client):
     test_client, _ = client
 
     response = test_client.get('/api/admin/commands')
 
     assert response.status_code == 200
-    setup_wifi = response.get_json()['commands']['Network']['setup-wifi']
+    commands = response.get_json()['commands']
+    setup_wifi = commands['Network']['setup-wifi']
     assert [param['name'] for param in setup_wifi['params']] == [
         'ssid', 'password', 'interface',
     ]
     assert setup_wifi['params'][1]['secret'] is True
     assert setup_wifi['params'][2]['default'] == 'wlan0'
+    assert {'reboot', 'shutdown'} <= commands['Power'].keys()
+    actual = [group for group in response.get_json()['group_order'] if group in commands]
+    expected = [group for group in admin._GROUP_ORDER if group in admin.COMMANDS]
+    assert actual == expected
+    assert response.get_json()['group_order'] == admin._GROUP_ORDER
 
 
 @pytest.mark.parametrize('payload', [
@@ -377,9 +461,30 @@ def test_post_run_executes_allowed_command(client):
 
 def test_get_commands_disabled_by_default(client):
     test_client, _ = client
-    with patch.object(admin, '_admin_allow_commands', return_value=False):
+    with patch.object(admin, '_admin_allow_commands', return_value=False), \
+         patch.object(admin, '_admin_allow_power', return_value=False):
         response = test_client.get('/api/admin/commands')
     assert response.status_code == 403
+
+
+def test_get_commands_includes_only_power_group_when_commands_disabled(client):
+    test_client, _ = client
+    with patch.object(admin, '_admin_allow_commands', return_value=False), \
+         patch.object(admin, '_admin_allow_power', return_value=True):
+        response = test_client.get('/api/admin/commands')
+
+    assert response.status_code == 200
+    assert list(response.get_json()['commands']) == ['Power']
+
+
+def test_get_commands_hides_power_group_when_power_disabled(client):
+    test_client, _ = client
+    with patch.object(admin, '_admin_allow_commands', return_value=True), \
+         patch.object(admin, '_admin_allow_power', return_value=False):
+        response = test_client.get('/api/admin/commands')
+
+    assert response.status_code == 200
+    assert 'Power' not in response.get_json()['commands']
 
 
 def test_post_run_disabled_by_default(client):
@@ -389,6 +494,16 @@ def test_post_run_disabled_by_default(client):
          patch.dict(admin._ALL_COMMANDS, {'safe-command': command}):
         response = test_client.post('/api/admin/run', json={'cmd': 'safe-command'})
     assert response.status_code == 403
+
+
+@pytest.mark.parametrize('command', ['reboot', 'shutdown'])
+def test_post_run_requires_power_endpoint_for_power_actions(client, command):
+    test_client, _ = client
+
+    response = test_client.post('/api/admin/run', json={'cmd': command})
+
+    assert response.status_code == 400
+    assert response.get_json()['error'] == 'Unknown or disallowed command'
 
 
 def test_get_visibility_exposes_allow_flags(client):
