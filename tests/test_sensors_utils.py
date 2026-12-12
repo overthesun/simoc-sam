@@ -7,6 +7,7 @@ def test_sensor_data_i2c_mapping():
     assert 0x61 in utils.I2C_TO_SENSOR_NAMES  # scd30
     assert 'scd30' in utils.I2C_TO_SENSOR_NAMES[0x61]
     assert 'pmsa003i' in utils.I2C_TO_SENSOR_NAMES[0x12]
+    assert 'ens161' in utils.I2C_TO_SENSOR_NAMES[0x53]
     # mock sensor has no i2c_address and must not appear in any lookup list
     assert all('mock' not in names for names in utils.I2C_TO_SENSOR_NAMES.values())
 
