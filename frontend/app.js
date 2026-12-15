@@ -606,7 +606,7 @@ function exportVisible() {
     return;
   }
   const allMetrics = [...new Set(Object.values(selection).flat())].sort();
-  const lines = [['sensor', 'timestamp_utc', ...allMetrics].join(',')];
+  const lines = [['timestamp_utc', ...allMetrics, 'sensor'].join(',')];
   const rows = [];
   for (const [sensor, metrics] of Object.entries(selection)) {
     const data = state.lastResult[sensor];
@@ -622,7 +622,7 @@ function exportVisible() {
   for (const {timestampMs, sensor, values} of rows) {
     const timestamp = new Date(timestampMs).toISOString()
       .replace('T', ' ').replace(/\.\d{3}Z$/, '');
-    lines.push([sensor, timestamp, ...values].map(formatCsvCell).join(','));
+    lines.push([timestamp, ...values, sensor].map(formatCsvCell).join(','));
   }
   downloadBlob(lines.join('\n'), 'sensor_data.csv', 'text/csv');
 }

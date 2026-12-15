@@ -317,9 +317,9 @@ def test_export_csv(client, db_conn):
     assert response.mimetype == 'text/csv'
     rows = list(csv.reader(response.data.decode().splitlines()))
     assert rows == [
-        ['sensor', 'timestamp_utc', 'co2', 'pressure'],
-        ['bme688', '2026-01-15 12:00:00', '', '1013.200000'],
-        ['scd30', '2026-01-15 12:00:00', '700.000000', ''],
+        ['timestamp_utc', 'co2', 'pressure', 'sensor'],
+        ['2026-01-15 12:00:00', '', '1013.200000', 'bme688'],
+        ['2026-01-15 12:00:00', '700.000000', '', 'scd30'],
     ]
 
 def test_export_csv_sorts_rows_rounds_decimals_and_drops_subseconds(client, db_conn):
@@ -335,15 +335,15 @@ def test_export_csv_sorts_rows_rounds_decimals_and_drops_subseconds(client, db_c
                                          'bme688': ['pressure']}, format='csv')
 
     rows = list(csv.reader(response.data.decode().splitlines()))
-    assert [row[:2] for row in rows[1:]] == [
-        ['bme688', '2026-01-15 12:00:00'],
-        ['scd30', '2026-01-15 13:00:00'],
-        ['scd30', '2026-01-15 14:00:00'],
+    assert [row[0] for row in rows[1:]] == [
+        '2026-01-15 12:00:00',
+        '2026-01-15 13:00:00',
+        '2026-01-15 14:00:00',
     ]
-    assert [row[2:] for row in rows[1:]] == [
-        ['', '1013.234568'],
-        ['701.987654', ''],
-        ['700.123457', ''],
+    assert [row[1:] for row in rows[1:]] == [
+        ['', '1013.234568', 'bme688'],
+        ['701.987654', '', 'scd30'],
+        ['700.123457', '', 'scd30'],
     ]
 
 def test_export_defaults_to_csv(client, db_conn):
