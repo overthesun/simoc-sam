@@ -27,4 +27,4 @@ godirect==1.2.1
 rich==15.0.0
 pillow==13.0.0
 adafruit-circuitpython-ssd1306==2.12.24
-adafruit-circuitpython-ssd1327==1.4.10
+adafruit-circuitpython-ssd1327==1.4.11
