@@ -75,6 +75,51 @@ def test_setup_venv_installs_dependencies():
         call(['/repo/venv/bin/python3', '-m', 'pip', 'install', '-e', '/repo']),
     ]
 
+def test_setup_passwordless_sudo_installs_validated_rule():
+    written_rules = []
+
+    def fake_run(command):
+        if command[1] == 'install' and command[-1].endswith('/validated'):
+            written_rules.append(pathlib.Path(command[-2]).read_text())
+        return True
+
+    with (
+        patch.dict('os.environ', {'SUDO_USER': 'pi'}),
+        patch.object(simoc_sam_cli, 'run', side_effect=fake_run) as mock_run,
+    ):
+        assert simoc_sam_cli.setup_passwordless_sudo() is True
+
+    commands = [call_args.args[0] for call_args in mock_run.call_args_list]
+    assert written_rules == ['pi ALL=(ALL) NOPASSWD: ALL\n']
+    assert commands[1][1:4] == ['visudo', '-c', '-f']
+    assert commands[2][-1] == '/etc/sudoers.d/99-simoc-sam-nopasswd'
+
+
+def test_setup_passwordless_sudo_stops_if_validation_fails():
+    with (
+        patch.dict('os.environ', {'SUDO_USER': 'pi'}),
+        patch.object(simoc_sam_cli, 'run', side_effect=[True, False]) as mock_run,
+    ):
+        assert simoc_sam_cli.setup_passwordless_sudo() is False
+
+    assert mock_run.call_count == 2
+
+
+def test_initial_setup_configures_passwordless_sudo():
+    with (
+        patch.object(simoc_sam_cli, 'setup_passwordless_sudo',
+                     return_value=True) as mock_setup_sudo,
+        patch.object(simoc_sam_cli, 'install_bash_aliases', return_value=True),
+        patch.object(simoc_sam_cli, 'remove_home_dirs', return_value=True),
+        patch.object(simoc_sam_cli, 'enable_i2c', return_value=True),
+        patch.object(simoc_sam_cli, 'setup_locale', return_value=True),
+        patch.object(simoc_sam_cli, 'update_apt_packages', return_value=True),
+        patch.object(simoc_sam_cli, 'setup_venv', return_value=True),
+    ):
+        assert simoc_sam_cli.initial_setup() is True
+
+    mock_setup_sudo.assert_called_once_with()
+
 
 def test_update_applies_dependency_and_frontend_changes():
     with (

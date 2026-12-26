@@ -848,6 +848,8 @@ def install_touchscreen():
 @cmd
 def initial_setup():
     """Perform the initial setup of the Raspberry Pi."""
+    print('Setting up passwordless sudo...')
+    sudo_ok = setup_passwordless_sudo()
     print('Installing bash aliases...')
     aliases_ok = install_bash_aliases()
     print('Removing empty home dirs...')
@@ -861,8 +863,31 @@ def initial_setup():
     print('Setting up virtualenv...')
     venv_ok = setup_venv()
     print('Initial setup complete.\n\nPlease reboot the system.\n')
-    return aliases_ok and dirs_ok and i2c_ok and locale_ok and apt_ok and venv_ok
+    return (sudo_ok and aliases_ok and dirs_ok and i2c_ok and locale_ok and
+            apt_ok and venv_ok)
 
+def setup_passwordless_sudo():
+    """Allow the user running initial setup to use sudo without a password."""
+    username = os.environ.get('SUDO_USER') or getpass.getuser()
+    if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_.-]*\$?', username):
+        print(f'Invalid username for sudoers entry: {username!r}')
+        return False
+
+    sudoers_path = pathlib.Path('/etc/sudoers.d/99-simoc-sam-nopasswd')
+    with tempfile.TemporaryDirectory(prefix='simoc-sam-sudoers-') as temp_dir:
+        candidate = pathlib.Path(temp_dir) / 'candidate'
+        validated = pathlib.Path(temp_dir) / 'validated'
+        candidate.write_text(f'{username} ALL=(ALL) NOPASSWD: ALL\n')
+
+        # Stage a root-owned, 0440 copy for visudo to check.
+        if not run(['sudo', 'install', '-o', 'root', '-g', 'root', '-m',
+                    '0440', str(candidate), str(validated)]):
+            return False
+        if not run(['sudo', 'visudo', '-c', '-f', str(validated)]):
+            return False
+        # Publish the drop-in only after it passes validation.
+        return run(['sudo', 'install', '-o', 'root', '-g', 'root', '-m',
+                    '0440', str(validated), str(sudoers_path)])
 
 def install_bash_aliases():
     """Install the .bash_aliases file in the home dir."""
